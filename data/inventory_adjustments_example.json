@@ -1,0 +1,14 @@
+[
+  {
+    "sku": "MILK-001",
+    "quantity_delta": 12,
+    "reference_id": "cycle-count-2026-12-10",
+    "note": "verified backroom delivery"
+  },
+  {
+    "sku": "RICE-001",
+    "quantity_delta": -3,
+    "reference_id": "shrink-2026-12-10",
+    "note": "damaged packaging"
+  }
+]
