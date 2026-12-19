@@ -1,11 +1,15 @@
 """SQLAlchemy engine, session, and local schema helpers."""
 
 from collections.abc import Generator
+import json
 
+import certifi
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import get_settings
+from app.core.database_url import postgres_url_from_secret
+from app.core.secrets import get_secret_string
 
 
 class Base(DeclarativeBase):
@@ -15,14 +19,38 @@ class Base(DeclarativeBase):
 def create_database_engine(database_url: str | None = None) -> Engine:
     """Create an engine for PostgreSQL or an explicitly supported SQLite local mode."""
 
-    url = database_url or get_settings().database_url
+    settings = get_settings()
+    if (
+        settings.environment.casefold() == "aws"
+        and database_url is None
+        and not settings.database_secret_arn
+    ):
+        raise ValueError("STOCKFLOW_DATABASE_SECRET_ARN is required in the AWS environment")
+    use_aws_secret = database_url is None and bool(settings.database_secret_arn)
+    if use_aws_secret:
+        if not settings.database_host:
+            raise ValueError("STOCKFLOW_DATABASE_HOST is required with STOCKFLOW_DATABASE_SECRET_ARN")
+        secret = json.loads(get_secret_string(settings.database_secret_arn or ""))
+        url = postgres_url_from_secret(
+            secret,
+            host=settings.database_host,
+            port=settings.database_port,
+            database=settings.database_name,
+        )
+    else:
+        url = database_url or settings.database_url
+
     options: dict[str, object] = {"future": True}
-    if url.startswith("sqlite"):
+    connect_args: dict[str, str] = {}
+    if str(url).startswith("sqlite"):
         options["connect_args"] = {"check_same_thread": False}
     else:
-        options["pool_pre_ping"] = True
+        options.update(pool_pre_ping=True, pool_size=1, max_overflow=0)
+        if settings.environment == "aws":
+            connect_args.update(sslmode="verify-full", sslrootcert=certifi.where())
+            options["connect_args"] = connect_args
     engine = create_engine(url, **options)
-    if url.startswith("sqlite"):
+    if str(url).startswith("sqlite"):
         event.listen(engine, "connect", _enable_sqlite_foreign_keys)
     return engine
 
