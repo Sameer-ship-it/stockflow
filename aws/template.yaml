@@ -1,45 +1,287 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
-Description: StockFlow API, scheduled replenishment and optional S3 inventory ingestion.
+Description: Temporary StockFlow backend with FastAPI, PostgreSQL and hourly replenishment.
 
 Parameters:
-  DatabaseUrl:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Default: vpc-0c3e14ffdb75ed317
+    Description: Existing default VPC verified for the stockflow profile.
+  PrivateSubnetACidr:
     Type: String
-    NoEcho: true
-    Description: PostgreSQL SQLAlchemy URL supplied by Secrets Manager/CI at deployment time.
+    Default: 172.31.48.0/20
+  PrivateSubnetBCidr:
+    Type: String
+    Default: 172.31.64.0/20
+  EnableBootstrap:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+    Description: Keep true for initial database role setup, then redeploy false to remove the bootstrap function.
+  EnableHourlySchedule:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Enable only after database role, schema, and API checks succeed.
   EnableS3Import:
     Type: String
     AllowedValues: ['true', 'false']
     Default: 'false'
-    Description: Create the optional S3-triggered inventory-ingestion path.
+    Description: Create the optional S3 inventory-import path and its free S3 gateway endpoint.
 
 Conditions:
+  HasBootstrap: !Equals [!Ref EnableBootstrap, 'true']
   HasImportBucket: !Equals [!Ref EnableS3Import, 'true']
+  HourlyScheduleEnabled: !Equals [!Ref EnableHourlySchedule, 'true']
 
 Globals:
   Function:
     Runtime: python3.12
-    CodeUri: ../
+    CodeUri: ../.aws-sam/backend-source
+    PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/StockFlowLambdaExecutionBoundary
     Timeout: 30
     MemorySize: 512
+    VpcConfig:
+      SecurityGroupIds:
+        - !Ref LambdaSecurityGroup
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
     Environment:
       Variables:
-        STOCKFLOW_DATABASE_URL: !Ref DatabaseUrl
-        STOCKFLOW_AUTO_CREATE_SCHEMA: 'false'
+        STOCKFLOW_DATABASE_SECRET_ARN: !Ref ApplicationDatabaseSecret
+        STOCKFLOW_DATABASE_HOST: !GetAtt StockFlowDatabase.Endpoint.Address
+        STOCKFLOW_DATABASE_PORT: !GetAtt StockFlowDatabase.Endpoint.Port
+        STOCKFLOW_DATABASE_NAME: stockflow
+        STOCKFLOW_API_AUTH_REQUIRED: 'true'
         STOCKFLOW_ENVIRONMENT: aws
+        STOCKFLOW_AUTO_CREATE_SCHEMA: 'false'
     LoggingConfig:
       LogFormat: JSON
 
 Resources:
-  StockFlowApi:
-    Type: AWS::Serverless::HttpApi
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
     Properties:
-      StageName: prod
+      VpcId: !Ref VpcId
+      AvailabilityZone: !Select [0, !GetAZs '']
+      CidrBlock: !Ref PrivateSubnetACidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-private-a'
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcId
+      AvailabilityZone: !Select [1, !GetAZs '']
+      CidrBlock: !Ref PrivateSubnetBCidr
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-private-b'
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-private'
+
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: StockFlow Lambda egress to PostgreSQL and Secrets Manager only.
+      VpcId: !Ref VpcId
+      SecurityGroupEgress: []
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-lambda'
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL ingress from StockFlow Lambda only.
+      VpcId: !Ref VpcId
+      SecurityGroupEgress: []
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-database'
+
+  SecretsEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Secrets Manager HTTPS ingress from StockFlow Lambda only.
+      VpcId: !Ref VpcId
+      SecurityGroupEgress: []
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-secrets-endpoint'
+
+  LambdaToDatabaseEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !GetAtt LambdaSecurityGroup.GroupId
+      DestinationSecurityGroupId: !GetAtt DatabaseSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+
+  DatabaseFromLambdaIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt DatabaseSecurityGroup.GroupId
+      SourceSecurityGroupId: !GetAtt LambdaSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+
+  LambdaToSecretsEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !GetAtt LambdaSecurityGroup.GroupId
+      DestinationSecurityGroupId: !GetAtt SecretsEndpointSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+
+  SecretsFromLambdaIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SecretsEndpointSecurityGroup.GroupId
+      SourceSecurityGroupId: !GetAtt LambdaSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+
+  SecretsManagerEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref VpcId
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.secretsmanager
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+      SecurityGroupIds:
+        - !GetAtt SecretsEndpointSecurityGroup.GroupId
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-secretsmanager'
+
+  OptionalS3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: HasImportBucket
+    Properties:
+      VpcId: !Ref VpcId
+      VpcEndpointType: Gateway
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      RouteTableIds:
+        - !Ref PrivateRouteTable
+
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnet group for temporary StockFlow PostgreSQL.
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-database'
+
+  ApplicationDatabaseSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${AWS::StackName}/database-app'
+      Description: Generated StockFlow application PostgreSQL login.
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"stockflow_app"}'
+        GenerateStringKey: password
+        PasswordLength: 40
+        ExcludePunctuation: true
+      Tags:
+        - Key: Stack
+          Value: !Ref AWS::StackName
+
+  ApiBearerTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub '${AWS::StackName}/api-bearer-token'
+      Description: Generated StockFlow demo API bearer token.
+      GenerateSecretString:
+        PasswordLength: 64
+        ExcludePunctuation: true
+      Tags:
+        - Key: Stack
+          Value: !Ref AWS::StackName
+
+  StockFlowDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      DBInstanceIdentifier: !Sub '${AWS::StackName}-db'
+      Engine: postgres
+      EngineVersion: '16.15'
+      DBName: stockflow
+      MasterUsername: stockflow_admin
+      ManageMasterUserPassword: true
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: '20'
+      StorageType: gp3
+      StorageEncrypted: true
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 1
+      DeleteAutomatedBackups: true
+      DeletionProtection: false
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      VPCSecurityGroups:
+        - !GetAtt DatabaseSecurityGroup.GroupId
+      Tags:
+        - Key: Stack
+          Value: !Ref AWS::StackName
 
   ApiFunction:
     Type: AWS::Serverless::Function
+    DependsOn:
+      - LambdaToDatabaseEgress
+      - DatabaseFromLambdaIngress
+      - LambdaToSecretsEgress
+      - SecretsFromLambdaIngress
     Properties:
+      FunctionName: !Sub '${AWS::StackName}-api'
       Handler: aws.api_handler.handler
+      ReservedConcurrentExecutions: 5
+      Policies:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource:
+                - !Ref ApplicationDatabaseSecret
+                - !Ref ApiBearerTokenSecret
+      Environment:
+        Variables:
+          STOCKFLOW_API_TOKEN_SECRET_ARN: !Ref ApiBearerTokenSecret
       Events:
         ApiRequest:
           Type: HttpApi
@@ -50,14 +292,60 @@ Resources:
 
   ReorderFunction:
     Type: AWS::Serverless::Function
+    DependsOn:
+      - LambdaToDatabaseEgress
+      - DatabaseFromLambdaIngress
+      - LambdaToSecretsEgress
+      - SecretsFromLambdaIngress
     Properties:
+      FunctionName: !Sub '${AWS::StackName}-reorder'
       Handler: aws.reorder_handler.handler
+      ReservedConcurrentExecutions: 1
+      Policies:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref ApplicationDatabaseSecret
       Events:
         ScheduledReorderCheck:
           Type: Schedule
           Properties:
             Schedule: rate(1 hour)
-            Enabled: true
+            Name: !Sub '${AWS::StackName}-hourly-reorder'
+            Enabled: !If [HourlyScheduleEnabled, true, false]
+
+  BootstrapFunction:
+    Type: AWS::Serverless::Function
+    Condition: HasBootstrap
+    DependsOn:
+      - LambdaToDatabaseEgress
+      - DatabaseFromLambdaIngress
+      - LambdaToSecretsEgress
+      - SecretsFromLambdaIngress
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-bootstrap'
+      Handler: aws.bootstrap_db_handler.handler
+      Timeout: 60
+      Policies:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource:
+                - !GetAtt StockFlowDatabase.MasterUserSecret.SecretArn
+                - !Ref ApplicationDatabaseSecret
+      Environment:
+        Variables:
+          STOCKFLOW_MASTER_SECRET_ARN: !GetAtt StockFlowDatabase.MasterUserSecret.SecretArn
+          STOCKFLOW_DATABASE_SECRET_ARN: !Ref ApplicationDatabaseSecret
+          STOCKFLOW_DATABASE_NAME: stockflow
+          STOCKFLOW_DATABASE_HOST: !GetAtt StockFlowDatabase.Endpoint.Address
+          STOCKFLOW_DATABASE_PORT: !GetAtt StockFlowDatabase.Endpoint.Port
 
   InventoryImportBucket:
     Type: AWS::S3::Bucket
@@ -66,11 +354,23 @@ Resources:
   S3ImportFunction:
     Type: AWS::Serverless::Function
     Condition: HasImportBucket
+    DependsOn:
+      - LambdaToDatabaseEgress
+      - DatabaseFromLambdaIngress
+      - LambdaToSecretsEgress
+      - SecretsFromLambdaIngress
     Properties:
       Handler: aws.s3_import_handler.handler
       Policies:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
         - S3ReadPolicy:
             BucketName: !Ref InventoryImportBucket
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref ApplicationDatabaseSecret
       Events:
         InventoryUpload:
           Type: S3
@@ -93,7 +393,60 @@ Resources:
                   - Name: suffix
                     Value: .json
 
+  StockFlowApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Name: !Sub '${AWS::StackName}-api'
+      StageName: $default
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ApiFunction}
+      RetentionInDays: 7
+
+  ReorderLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ReorderFunction}
+      RetentionInDays: 7
+
+  BootstrapLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasBootstrap
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${BootstrapFunction}
+      RetentionInDays: 7
+
+  S3ImportLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasImportBucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${S3ImportFunction}
+      RetentionInDays: 7
+
 Outputs:
   ApiUrl:
-    Description: API Gateway endpoint after deployment.
-    Value: !Sub https://${StockFlowApi}.execute-api.${AWS::Region}.amazonaws.com/prod
+    Description: Root URL for the $default API Gateway HTTP API stage.
+    Value: !Sub https://${StockFlowApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+  ApiTokenSecretArn:
+    Description: Retrieve this generated token from Secrets Manager after deployment.
+    Value: !Ref ApiBearerTokenSecret
+  DatabaseEndpoint:
+    Description: Private PostgreSQL endpoint.
+    Value: !GetAtt StockFlowDatabase.Endpoint.Address
+  ReorderFunctionName:
+    Description: Invoke once after bootstrap to create the initial schema.
+    Value: !Ref ReorderFunction
+  BootstrapFunctionName:
+    Condition: HasBootstrap
+    Description: One-time bootstrap function. Remove with EnableBootstrap=false after invocation.
+    Value: !Ref BootstrapFunction
