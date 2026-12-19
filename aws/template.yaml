@@ -1,0 +1,99 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: StockFlow API, scheduled replenishment and optional S3 inventory ingestion.
+
+Parameters:
+  DatabaseUrl:
+    Type: String
+    NoEcho: true
+    Description: PostgreSQL SQLAlchemy URL supplied by Secrets Manager/CI at deployment time.
+  EnableS3Import:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Create the optional S3-triggered inventory-ingestion path.
+
+Conditions:
+  HasImportBucket: !Equals [!Ref EnableS3Import, 'true']
+
+Globals:
+  Function:
+    Runtime: python3.12
+    CodeUri: ../
+    Timeout: 30
+    MemorySize: 512
+    Environment:
+      Variables:
+        STOCKFLOW_DATABASE_URL: !Ref DatabaseUrl
+        STOCKFLOW_AUTO_CREATE_SCHEMA: 'false'
+        STOCKFLOW_ENVIRONMENT: aws
+    LoggingConfig:
+      LogFormat: JSON
+
+Resources:
+  StockFlowApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: prod
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: aws.api_handler.handler
+      Events:
+        ApiRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref StockFlowApi
+            Path: /{proxy+}
+            Method: ANY
+
+  ReorderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: aws.reorder_handler.handler
+      Events:
+        ScheduledReorderCheck:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 hour)
+            Enabled: true
+
+  InventoryImportBucket:
+    Type: AWS::S3::Bucket
+    Condition: HasImportBucket
+
+  S3ImportFunction:
+    Type: AWS::Serverless::Function
+    Condition: HasImportBucket
+    Properties:
+      Handler: aws.s3_import_handler.handler
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref InventoryImportBucket
+      Events:
+        InventoryUpload:
+          Type: S3
+          Properties:
+            Bucket: !Ref InventoryImportBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: .csv
+        InventoryJsonUpload:
+          Type: S3
+          Properties:
+            Bucket: !Ref InventoryImportBucket
+            Events: s3:ObjectCreated:*
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: suffix
+                    Value: .json
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway endpoint after deployment.
+    Value: !Sub https://${StockFlowApi}.execute-api.${AWS::Region}.amazonaws.com/prod
