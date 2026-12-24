@@ -246,6 +246,7 @@ Resources:
       AllocatedStorage: '20'
       StorageType: gp3
       StorageEncrypted: true
+      KmsKeyId: arn:aws:kms:ap-south-1:002329573460:key/2b80f842-7dd7-4aeb-b3b5-1783578af211
       PubliclyAccessible: false
       MultiAZ: false
       BackupRetentionPeriod: 1
@@ -268,7 +269,7 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-api'
       Handler: aws.api_handler.handler
-      ReservedConcurrentExecutions: 5
+      
       Policies:
         - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
         - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
@@ -300,7 +301,7 @@ Resources:
     Properties:
       FunctionName: !Sub '${AWS::StackName}-reorder'
       Handler: aws.reorder_handler.handler
-      ReservedConcurrentExecutions: 1
+      
       Policies:
         - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
         - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
