@@ -3,7 +3,7 @@
 from collections.abc import Generator
 import json
 
-import certifi
+from pathlib import Path
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -47,7 +47,7 @@ def create_database_engine(database_url: str | None = None) -> Engine:
     else:
         options.update(pool_pre_ping=True, pool_size=1, max_overflow=0)
         if settings.environment == "aws":
-            connect_args.update(sslmode="verify-full", sslrootcert=certifi.where())
+            connect_args.update(sslmode="verify-full", sslrootcert=str(Path(__file__).resolve().parent.parent / 'global-bundle.pem'))
             options["connect_args"] = connect_args
     engine = create_engine(url, **options)
     if str(url).startswith("sqlite"):

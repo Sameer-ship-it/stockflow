@@ -6,7 +6,7 @@ import json
 import os
 from typing import Any
 
-import certifi
+from pathlib import Path
 from psycopg import sql
 from sqlalchemy import create_engine
 
@@ -39,7 +39,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, str]:
         pool_pre_ping=True,
         pool_size=1,
         max_overflow=0,
-        connect_args={"sslmode": "verify-full", "sslrootcert": certifi.where()},
+        connect_args={"sslmode": "verify-full", "sslrootcert": str(Path(__file__).resolve().parent.parent / 'global-bundle.pem')},
     )
     connection = engine.raw_connection()
     try:
