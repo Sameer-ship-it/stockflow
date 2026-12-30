@@ -34,8 +34,9 @@ from app.schemas import (
     SupplierResponse,
 )
 from app.services import catalog, imports, purchase_orders, reorder, reporting, sales
+from app.security import require_api_token
 
-router = APIRouter(prefix="/api/v1")
+router = APIRouter(prefix="/api/v1", dependencies=[Depends(require_api_token)])
 
 
 def _inventory_response(inventory: Inventory) -> InventoryResponse:
